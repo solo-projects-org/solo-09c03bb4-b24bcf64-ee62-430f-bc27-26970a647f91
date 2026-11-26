@@ -64,6 +64,19 @@ CREATE TABLE IF NOT EXISTS plans (
 CREATE INDEX IF NOT EXISTS idx_shifts_case ON shifts(case_id, pos);
 CREATE INDEX IF NOT EXISTS idx_verifications_case ON verifications(case_id);
 CREATE INDEX IF NOT EXISTS idx_plans_case ON plans(case_id, id);
+
+-- 单船交接账登记。刻意不对 case_id 加外键 / ON DELETE CASCADE：
+-- 原核查删除后，交接登记必须保留（页面标“缺档”）。
+CREATE TABLE IF NOT EXISTS handover_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id INTEGER NOT NULL,
+    case_name_snapshot TEXT NOT NULL DEFAULT '',
+    open_no TEXT NOT NULL DEFAULT '',
+    close_no TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT,
+    UNIQUE(case_id)
+);
 """
 
 
@@ -326,3 +339,101 @@ def save_search_state(case_id: int, result: dict[str, Any], plan_id: int | None)
         ),
     )
     db.commit()
+
+
+# ---------------------------------------------------------------------------
+# Handover entries（单船交接账）
+# ---------------------------------------------------------------------------
+
+
+def create_handover_entry(
+    *,
+    case_id: int,
+    open_no: str = "",
+    close_no: str = "",
+) -> int:
+    """登记一个航次的交接单号。每个核查（航次）只允许登记一次。
+
+    会快照核查名称；即使之后 cases 行被删除，交接登记与名称仍保留。
+    """
+    db = get_db()
+    case = get_case(case_id)
+    name_snapshot = case["name"] if case is not None else f"已删除核查 #{case_id}"
+    now = utc_now_iso()
+    cur = db.execute(
+        """
+        INSERT INTO handover_entries (case_id, case_name_snapshot, open_no, close_no,
+                                      created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (case_id, name_snapshot, open_no or "", close_no or "", now, now),
+    )
+    db.commit()
+    return int(cur.lastrowid)
+
+
+def get_handover_entry(entry_id: int) -> sqlite3.Row | None:
+    return get_db().execute(
+        "SELECT * FROM handover_entries WHERE id = ?", (entry_id,)
+    ).fetchone()
+
+
+def get_handover_entry_by_case(case_id: int) -> sqlite3.Row | None:
+    return get_db().execute(
+        "SELECT * FROM handover_entries WHERE case_id = ?", (case_id,)
+    ).fetchone()
+
+
+def list_handover_entries() -> list[sqlite3.Row]:
+    """全部交接登记，LEFT JOIN 活的核查；核查已删时 live_case_id 为 NULL（缺档）。"""
+    return list(
+        get_db()
+        .execute(
+            """
+            SELECT h.*,
+                   c.id AS live_case_id,
+                   c.name AS live_name,
+                   c.initial_stock AS initial_stock,
+                   c.final_stock AS final_stock,
+                   c.capacity AS capacity,
+                   c.fuel_limit AS fuel_limit
+              FROM handover_entries h
+              LEFT JOIN cases c ON c.id = h.case_id
+             ORDER BY h.id
+            """
+        )
+        .fetchall()
+    )
+
+
+def update_handover_numbers(entry_id: int, open_no: str, close_no: str) -> None:
+    """一次性改两个号并提交；失败回滚，调用方据此沿用原登记与汇总。"""
+    db = get_db()
+    try:
+        db.execute(
+            """
+            UPDATE handover_entries
+               SET open_no = ?, close_no = ?, updated_at = ?
+             WHERE id = ?
+            """,
+            (open_no or "", close_no or "", utc_now_iso(), entry_id),
+        )
+        db.commit()
+    except sqlite3.Error:
+        db.rollback()
+        raise
+
+
+def delete_handover_entry(entry_id: int) -> None:
+    """只移除交接登记，不删除原核查。"""
+    db = get_db()
+    db.execute("DELETE FROM handover_entries WHERE id = ?", (entry_id,))
+    db.commit()
+
+
+def handover_demo_exists(marker: str) -> bool:
+    row = get_db().execute(
+        "SELECT 1 FROM handover_entries WHERE case_name_snapshot LIKE ? LIMIT 1",
+        (marker + "%",),
+    ).fetchone()
+    return row is not None

@@ -1,0 +1,299 @@
+{% extends "base.html" %}
+{% block title %}单船交接账 · 港务耗油核查{% endblock %}
+{% block content %}
+
+<section class="page-head detail-head">
+  <div>
+    <p class="breadcrumb"><a href="{{ url_for('index') }}">核查列表</a> / 单船交接账</p>
+    <h1>单船交接账 · 连续航次耗油合并核对</h1>
+    <p class="lead">
+      从已有核查中选择航次登记（每个航次只登一次），填写并可随时更正期初、期末交接单号。
+      系统先按<strong>全部登记</strong>核对交接号：同号多个期初/期末的涉及航次一律
+      <span class="badge badge-pending">待查</span>；仅凭交接号成环的航次也列为待查。
+      其余只汇总<strong>现用账闭合</strong>的航次；前后航次须交接号与实测存量都相同才接续，
+      逐段列出顺序、实际总耗油与断开原因。原核查删除后登记保留为
+      <span class="badge badge-missing">缺档</span>，不计油耗、不跨档接续。
+    </p>
+  </div>
+</section>
+
+{# ---------------- 登记 / 示例 ---------------- #}
+<section class="card" id="register">
+  <h2>① 登记航次 / 放入可试交接账</h2>
+  <div class="handover-actions">
+    <form action="{{ url_for('handover_seed_demo') }}" method="post" class="demo-inline">
+      <button class="btn btn-primary" type="submit">⚓ 一键放入可试的交接账（海宁轮示例）</button>
+      <span class="muted small">
+        一次覆盖：正常相接段、存量不符断口、同号多期初待查、交接号成环待查、缺档与现用账不闭合。
+      </span>
+    </form>
+  </div>
+
+  <form action="{{ url_for('handover_register') }}" method="post" class="register-form">
+    <label class="field register-case">
+      <span>选择已有核查（航次）</span>
+      <select name="case_id" required {% if not unregistered_cases %}disabled{% endif %}>
+        {% if unregistered_cases %}
+          {% for c in unregistered_cases %}
+            <option value="{{ c.id }}" {% if selected_case_id == c.id %}selected{% endif %}>#{{ c.id }} · {{ c.name }}（{{ c.shift_count }} 班）</option>
+          {% endfor %}
+        {% else %}
+          <option>所有已有核查都已登记（每个航次限登一次）</option>
+        {% endif %}
+      </select>
+    </label>
+    <label class="field">
+      <span>期初交接单号（可后补 / 更正）</span>
+      <input type="text" name="open_no" maxlength="64" placeholder="例如 HO-100">
+    </label>
+    <label class="field">
+      <span>期末交接单号</span>
+      <input type="text" name="close_no" maxlength="64" placeholder="例如 HO-200">
+    </label>
+    <button class="btn btn-primary" type="submit" {% if not unregistered_cases %}disabled{% endif %}>
+      登记该航次
+    </button>
+    <a class="btn btn-ghost" href="{{ url_for('index') }}">去新建核查</a>
+  </form>
+</section>
+
+{% if not ledger.has_any %}
+<section class="card">
+  <div class="verdict verdict-none">
+    <div class="verdict-title">这本交接账还没有登记</div>
+    <div class="verdict-body">
+      先点上方“一键放入可试的交接账”查看完整效果，或从“选择已有核查”挑一个航次开始登记。
+      也可用 <code>GET /api/handover</code> 取结构化核对结果。
+    </div>
+  </div>
+</section>
+{% endif %}
+
+{% if ledger.has_any %}
+{# ---------------- 总览 ---------------- #}
+<section class="param-bar card ledger-stats">
+  <div class="param"><span class="param-label">全部交接登记</span>
+    <span class="param-value">{{ rows|length }} 笔</span></div>
+  <div class="param"><span class="param-label">可汇总航次（现用账闭合）</span>
+    <span class="param-value">{{ ledger.counted_voyage_count }} 个</span></div>
+  <div class="param"><span class="param-label">汇总段数</span>
+    <span class="param-value">{{ ledger.segments|length }} 段</span></div>
+  <div class="param"><span class="param-label">待查航次</span>
+    <span class="param-value {% if ledger.pending %}stat-warn{% endif %}">{{ ledger.pending|length }} 个</span></div>
+  <div class="param"><span class="param-label">可汇总实际总耗油合计</span>
+    <span class="param-value strong">{{ ledger.grand_total_display }} L</span></div>
+</section>
+
+{# ---------------- 分段账 ---------------- #}
+<section class="card" id="segments">
+  <h2>② 逐段交接账：航次顺序、衔接核对与实际总耗油</h2>
+  <p class="muted small">
+    逐段列出航次顺序和实际总耗油，并标明断开的原因。段内相邻航次满足“期末交接号 = 下一期初交接号”
+    且“实测期末存量 = 下一期初存量”；段合计只含现用账闭合的航次。
+    红色/灰色条带即每一个断开的原因。
+    另有 {{ ledger.pending|length }} 个待查航次不参与分段，见第 ③ 节。
+  </p>
+
+  {% for chain in ledger.chains %}
+  <div class="chain-wrap">
+    {% for block in chain.blocks %}
+
+      {% if block.kind == 'segment' %}
+      {% set seg = block.segment %}
+      <div class="seg-card">
+        <div class="seg-head">
+          <span class="seg-title">第 {{ seg.index }} 段</span>
+          <span class="muted small">{% if seg.voyage_count == 1 %}单航次段{% else %}{{ seg.voyage_count }} 个航次相接{% endif %}</span>
+          <span class="seg-total">段实际总耗油 <strong>{{ seg.total_display }}</strong> L</span>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table compact seg-table">
+            <thead>
+              <tr>
+                <th>顺序</th><th>航次（核查）</th>
+                <th>期初交接号</th><th class="num">期初实测 (L)</th>
+                <th>期末交接号</th><th class="num">期末实测 (L)</th>
+                <th class="num">实际耗油 (L)</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for e in seg.entries %}
+              <tr>
+                <td class="seq-cell">{{ loop.index }}</td>
+                <td class="voyage-cell">
+                  {% if e.exists %}
+                    <a href="{{ url_for('case_detail', case_id=e.case_id) }}"><strong>{{ e.name }}</strong> <span class="muted">#{{ e.case_id }}</span></a>
+                  {% else %}
+                    <strong>{{ e.name }}</strong> <span class="badge badge-missing">缺档</span>
+                  {% endif %}
+                </td>
+                <td><span class="handover-no">{{ e.open_no or '—' }}</span></td>
+                <td class="num">{{ e.initial_display }}</td>
+                <td><span class="handover-no">{{ e.close_no or '—' }}</span></td>
+                <td class="num">{{ e.final_display }}</td>
+                <td class="num fuel-num">{{ e.total_display }}</td>
+              </tr>
+              {% if not loop.last %}
+              {% set link = seg.links[loop.index0] %}
+              <tr class="connector-row connector-ok">
+                <td colspan="7">
+                  <span class="link-mark">✓ 接续</span> {{ link.reason }}
+                </td>
+              </tr>
+              {% endif %}
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {% elif block.kind == 'break' %}
+      <div class="break-strip break-stock">
+        <span class="break-mark">✕ 断开</span>
+        <span class="break-text">{{ block.connector.reason }}</span>
+      </div>
+
+      {% elif block.kind == 'barrier' %}
+      <div class="barrier-card">
+        <div class="barrier-head">
+          <span class="break-mark">⛔ 分段断开 / 不计油耗</span>
+          {% for r in block.reasons %}<span class="barrier-reason">{{ r }}</span>{% endfor %}
+        </div>
+
+        <div class="barrier-entries">
+          {% for e in block.entries %}
+          <div class="barrier-entry {{ 'is-missing' if e.missing else 'is-unclosed' }}">
+            <div class="barrier-entry-title">
+              {% if e.missing %}<span class="badge badge-missing">缺档</span>
+              {% else %}<span class="badge badge-unclosed">现用账不闭合</span>{% endif %}
+              <strong>{{ e.name }}</strong>
+              <span class="muted small">登记 #{{ e.id }}{% if e.case_id %} · 核查 #{{ e.case_id }}{% endif %}</span>
+            </div>
+            <div class="small muted">
+              期初号 <span class="handover-no">{{ e.open_no or '—' }}</span> /
+              期末号 <span class="handover-no">{{ e.close_no or '—' }}</span>
+              {% if not e.missing %}
+                · 填报耗油合计 {{ e.total_display }} L，但现用账不闭合，<strong>不计入汇总</strong>
+              {% else %}
+                · 原核查已删除，<strong>无油耗可计，也不跨过本航次接续</strong>
+              {% endif %}
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+
+        {% if block.connectors %}
+        <ul class="connector-list">
+          {% for c in block.connectors %}
+          <li class="{{ 'link-ok' if c.ok else 'link-bad' }}">
+            {{ '✓' if c.ok else '✕' }} {{ c.reason }}
+          </li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+      {% endif %}
+
+    {% endfor %}
+  </div>
+  {% endfor %}
+</section>
+
+{# ---------------- 待查 ---------------- #}
+<section class="card" id="pending">
+  <h2>③ 待查航次（{{ ledger.pending|length }}）—— 不计油耗、不参与汇总</h2>
+  {% if ledger.pending %}
+  <div class="table-scroll">
+    <table class="data-table">
+      <thead>
+        <tr><th>登记#</th><th>航次</th><th>期初交接号</th><th>期末交接号</th><th>待查原因</th></tr>
+      </thead>
+      <tbody>
+        {% for e in ledger.pending %}
+        <tr class="row-pending">
+          <td>{{ e.id }}</td>
+          <td class="voyage-cell">
+            {% if e.exists %}
+              <a href="{{ url_for('case_detail', case_id=e.case_id) }}">{{ e.name }}</a>
+            {% else %}{{ e.name }} <span class="badge badge-missing">缺档</span>{% endif %}
+            <div><span class="badge badge-pending">{{ e.status_zh }}</span></div>
+          </td>
+          <td><span class="handover-no">{{ e.open_no or '—' }}</span></td>
+          <td><span class="handover-no">{{ e.close_no or '—' }}</span></td>
+          <td><ul class="issue-list">{% for msg in e.issues %}<li>⚠ {{ msg }}</li>{% endfor %}</ul></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">没有待查航次：不存在重号，也没有仅凭交接号形成的环。</p>
+  {% endif %}
+</section>
+
+{# ---------------- 全部登记 / 改号 ---------------- #}
+<section class="card" id="entries">
+  <h2>④ 全部交接登记（{{ rows|length }}）—— 填写 / 更正交接单号</h2>
+  <p class="muted small">
+    每行一个航次，两个号在同一次保存中一起提交；保存成功后立即按新登记重新分段，
+    若保存失败（如超长或数据库错误）则回滚，沿用原登记与原汇总。
+  </p>
+  <div class="table-scroll">
+    <table class="data-table entries-table">
+      <thead>
+        <tr>
+          <th>#</th><th>航次 / 核查</th><th>状态</th>
+          <th>期初交接单号</th><th>期末交接单号</th>
+          <th class="num">期初/期末实测 (L)</th><th class="num">实际耗油</th><th>操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for e in ledger.entries %}
+        <tr id="entry-{{ e.id }}" class="{{ 'row-pending' if e.pending else ('row-missing' if e.missing else ('row-unclosed' if e.closed is false else '')) }}">
+          <td>{{ e.id }}</td>
+          <td class="voyage-cell">
+            {% if e.exists %}
+              <a href="{{ url_for('case_detail', case_id=e.case_id) }}"><strong>{{ e.name }}</strong></a>
+              <div class="muted small">核查 #{{ e.case_id }} · 登记于 {{ row_map[e.id]['created_at']|dt }}</div>
+            {% else %}
+              <strong>{{ e.name }}</strong>
+              <div class="muted small">原核查 #{{ e.case_id }} 已删除 · 登记于 {{ row_map[e.id]['created_at']|dt }}</div>
+            {% endif %}
+          </td>
+          <td><span class="badge badge-status-{{ e.status_code }}">{{ e.status_zh }}</span></td>
+          <td colspan="2" class="edit-cell">
+            <form action="{{ url_for('handover_update_numbers', entry_id=e.id) }}" method="post" class="number-edit-form">
+              <input type="text" name="open_no" value="{{ e.open_no or '' }}" maxlength="64"
+                     aria-label="期初交接单号" placeholder="期初号">
+              <input type="text" name="close_no" value="{{ e.close_no or '' }}" maxlength="64"
+                     aria-label="期末交接单号" placeholder="期末号">
+              <button class="btn btn-tiny btn-primary" type="submit">改号保存</button>
+            </form>
+          </td>
+          <td class="num small">
+            {{ e.initial_display }} / {{ e.final_display }}
+          </td>
+          <td class="num">
+            {% if e.countable %}
+              <strong>{{ e.total_display }}</strong> L
+            {% elif e.exists and e.closed is false %}
+              <span class="muted" title="现用账不闭合，不计入汇总">{{ e.total_display }} L（不计）</span>
+            {% else %}
+              <span class="muted">—</span>
+            {% endif %}
+          </td>
+          <td class="verify-cell">
+            <form action="{{ url_for('handover_unregister', entry_id=e.id) }}" method="post" class="inline-form"
+                  onsubmit="return confirm('移除该交接登记？原核查不会被删除。');">
+              <button class="btn btn-tiny btn-ghost" type="submit">移除登记</button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% endblock %}

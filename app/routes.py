@@ -18,8 +18,14 @@ from flask import (
     url_for,
 )
 
-from . import core, sample_data, storage
+from . import core, handover, handover_demo, sample_data, storage
 from .core import AuditError, Shift, Report, parse_nonneg_decimal
+
+HANDOVER_NO_MAX = 64
+
+
+class HandoverSaveError(ValueError):
+    """交接单号保存失败（含校验失败）；路由据此沿用原登记与汇总。"""
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +236,84 @@ def _build_detail(case_id: int) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 单船交接账视图模型
+# ---------------------------------------------------------------------------
+
+
+def _clean_handover_no(raw: Any, field_label: str) -> str:
+    if raw is None:
+        return ""
+    if not isinstance(raw, str):
+        try:
+            raw = str(raw)
+        except Exception:  # noqa: BLE001 - 任何无法转字符串的输入都按保存失败处理
+            raise HandoverSaveError(f"{field_label}格式无效")
+    text = raw.strip()
+    if len(text) > HANDOVER_NO_MAX:
+        raise HandoverSaveError(f"{field_label}最长 {HANDOVER_NO_MAX} 个字符，请核对后再保存")
+    return text
+
+
+def _read_numbers(src: Any) -> tuple[str, str]:
+    return (
+        _clean_handover_no(src.get("open_no", ""), "期初交接单号"),
+        _clean_handover_no(src.get("close_no", ""), "期末交接单号"),
+    )
+
+
+def _build_handover_view() -> tuple[list[Any], dict[str, Any], list[Any]]:
+    """返回 (登记行, 分析结果, 尚未登记的核查列表)。"""
+    rows = storage.list_handover_entries()
+    records: list[handover.VoyageRecord] = []
+
+    for h in rows:
+        case_exists = h["live_case_id"] is not None
+        if case_exists:
+            case = storage.get_case(int(h["case_id"]))
+            params = _case_decimals(case)
+            shifts = _shifts_to_domain(storage.list_shifts(int(h["case_id"])))
+            baseline = core.evaluate_choices(
+                shifts,
+                params["initial_stock"],
+                params["final_stock"],
+                params["capacity"],
+            )
+            records.append(
+                handover.VoyageRecord(
+                    reg_id=int(h["id"]),
+                    case_id=int(h["case_id"]),
+                    name=case["name"],
+                    open_no=h["open_no"],
+                    close_no=h["close_no"],
+                    exists=True,
+                    closed=baseline.closed,
+                    initial_stock=params["initial_stock"],
+                    final_stock=params["final_stock"],
+                    total_consume=baseline.total_consume,
+                )
+            )
+        else:
+            records.append(
+                handover.VoyageRecord(
+                    reg_id=int(h["id"]),
+                    case_id=int(h["case_id"]),
+                    name=h["case_name_snapshot"] or f"已删除核查 #{h['case_id']}",
+                    open_no=h["open_no"],
+                    close_no=h["close_no"],
+                    exists=False,
+                )
+            )
+
+    ledger = handover.analyze_ledger(records)
+
+    registered_case_ids = {int(h["case_id"]) for h in rows}
+    unregistered_cases = [
+        c for c in storage.list_cases() if int(c["id"]) not in registered_case_ids
+    ]
+    return rows, ledger, unregistered_cases
+
+
+# ---------------------------------------------------------------------------
 # 路由注册
 # ---------------------------------------------------------------------------
 
@@ -360,6 +444,158 @@ def register_routes(app: Flask) -> None:
         storage.delete_case(case_id)
         flash(f"核查 #{case_id} 已删除。", "success")
         return redirect(url_for("index"))
+
+    # ---------------- 单船交接账 ----------------
+
+    @app.get("/handover")
+    def handover_page() -> str:
+        rows, ledger, unregistered_cases = _build_handover_view()
+        row_map = {int(r["id"]): r for r in rows}
+        try:
+            selected_case_id = int(request.args.get("case_id", ""))
+        except (TypeError, ValueError):
+            selected_case_id = None
+        return render_template(
+            "handover.html",
+            ledger=ledger,
+            rows=rows,
+            row_map=row_map,
+            unregistered_cases=unregistered_cases,
+            selected_case_id=selected_case_id,
+            demo_marker=handover_demo.MARKER,
+        )
+
+    @app.route("/handover/demo", methods=["GET", "POST"])
+    def handover_seed_demo():
+        result = handover_demo.seed_demo()
+        if result.get("created"):
+            flash(
+                "已生成“海宁轮”可试交接账：含完整相接段、存量不符断口、重号待查、"
+                "成环待查、缺档与不闭合航次，可直接改号试算。",
+                "success",
+            )
+        else:
+            flash("可试交接账示例已存在，未重复生成（避免同一交接号被重复登记）。", "warning")
+        return redirect(url_for("handover_page") + "#segments")
+
+    def _handover_register_response(*, wants_json: bool):
+        src = (request.get_json(silent=True) if request.is_json else None) or request.form
+        try:
+            try:
+                case_id = int(src.get("case_id", ""))
+            except (TypeError, ValueError):
+                raise HandoverSaveError("请选择要登记的已有核查（航次）")
+            case = storage.get_case(case_id)
+            if case is None:
+                raise HandoverSaveError(f"核查 #{case_id} 不存在，无法登记")
+            open_no, close_no = _read_numbers(src)
+            existing = storage.get_handover_entry_by_case(case_id)
+            if existing is not None:
+                raise HandoverSaveError("该航次已登记过，每个航次只能登一次；可在下方列表更正交接单号")
+            entry_id = storage.create_handover_entry(
+                case_id=case_id, open_no=open_no, close_no=close_no
+            )
+        except HandoverSaveError as exc:
+            if wants_json:
+                return jsonify({"ok": False, "error": str(exc)}), 400
+            flash(str(exc), "error")
+            return redirect(url_for("handover_page") + "#register")
+
+        if wants_json:
+            return jsonify({"ok": True, "entry_id": entry_id})
+        flash(f"已登记航次核查 #{case_id}，可在“全部交接登记”中更正交接单号。", "success")
+        return redirect(url_for("handover_page") + "#segments")
+
+    @app.post("/handover/register")
+    def handover_register():
+        return _handover_register_response(wants_json=False)
+
+    @app.post("/api/handover/register")
+    def api_handover_register():
+        return _handover_register_response(wants_json=True)
+
+    def _handover_numbers_response(entry_id: int, *, wants_json: bool):
+        entry = storage.get_handover_entry(entry_id)
+        if entry is None:
+            if wants_json:
+                return jsonify({"ok": False, "error": "交接登记不存在"}), 404
+            abort(404)
+
+        src = (request.get_json(silent=True) if request.is_json else None) or request.form
+        try:
+            open_no, close_no = _read_numbers(src)
+        except HandoverSaveError as exc:
+            if wants_json:
+                _, old_ledger, _ = _build_handover_view()
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "error": str(exc),
+                            "kept_previous": True,
+                            "ledger": handover.to_jsonable(old_ledger),
+                        }
+                    ),
+                    400,
+                )
+            flash(
+                "交接单号保存失败，沿用原登记和汇总，未做任何改动。"
+                f"（原因：{exc}）",
+                "error",
+            )
+            return redirect(url_for("handover_page") + f"#entry-{entry_id}")
+
+        try:
+            storage.update_handover_numbers(entry_id, open_no, close_no)
+        except Exception as exc:  # noqa: BLE001 - 任何保存失败都要保留原登记/汇总
+            app.logger.exception("handover number save failed for entry %s", entry_id)
+            if wants_json:
+                _, ledger, _ = _build_handover_view()
+                return (
+                    jsonify(
+                        {
+                            "ok": False,
+                            "error": f"保存失败：{exc}",
+                            "kept_previous": True,
+                            "ledger": handover.to_jsonable(ledger),
+                        }
+                    ),
+                    500,
+                )
+            flash(
+                "交接单号保存失败，沿用原登记和汇总，未做任何改动。"
+                f"（原因：{exc}）",
+                "error",
+            )
+            return redirect(url_for("handover_page") + f"#entry-{entry_id}")
+
+        if wants_json:
+            _, ledger, _ = _build_handover_view()
+            return jsonify({"ok": True, "entry_id": entry_id, "ledger": handover.to_jsonable(ledger)})
+
+        flash("交接单号已更正，分段与汇总已按新登记重新计算。", "success")
+        return redirect(url_for("handover_page") + "#segments")
+
+    @app.post("/handover/entries/<int:entry_id>/numbers")
+    def handover_update_numbers(entry_id: int):
+        return _handover_numbers_response(entry_id, wants_json=False)
+
+    @app.post("/api/handover/entries/<int:entry_id>/numbers")
+    def api_handover_update_numbers(entry_id: int):
+        return _handover_numbers_response(entry_id, wants_json=True)
+
+    @app.post("/handover/entries/<int:entry_id>/unregister")
+    def handover_unregister(entry_id: int):
+        entry = storage.get_handover_entry(entry_id)
+        if entry is not None:
+            storage.delete_handover_entry(entry_id)
+            flash(f"已移除交接登记 #{entry_id}（原核查未删除）。", "success")
+        return redirect(url_for("handover_page"))
+
+    @app.get("/api/handover")
+    def api_handover():
+        _rows, ledger, _unregistered = _build_handover_view()
+        return jsonify({"ok": True, "ledger": handover.to_jsonable(ledger)})
 
     # ---------------- JSON API ----------------
 

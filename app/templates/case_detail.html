@@ -11,10 +11,13 @@
       创建于 {{ case.created_at|dt }}
     </p>
   </div>
-  <form action="{{ url_for('delete_case', case_id=case.id) }}" method="post"
-        onsubmit="return confirm('确定删除该核查及其班报、核实记录与方案？此操作不可恢复。');">
-    <button class="btn btn-danger-ghost" type="submit">删除本核查</button>
-  </form>
+  <div class="detail-actions">
+    <a class="btn btn-small" href="{{ url_for('handover_page', case_id=case.id) }}#register">⚓ 登记到单船交接账</a>
+    <form action="{{ url_for('delete_case', case_id=case.id) }}" method="post"
+          onsubmit="return confirm('确定删除该核查及其班报、核实记录与方案？\n（若已登记到交接账，该笔交接登记会保留并标为缺档。）');">
+      <button class="btn btn-danger-ghost" type="submit">删除本核查</button>
+    </form>
+  </div>
 </section>
 
 <section class="param-bar card">
